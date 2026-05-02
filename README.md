@@ -5,7 +5,7 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 [![PHP Version](https://img.shields.io/packagist/php-v/pyrx/synapse)](https://packagist.org/packages/pyrx/synapse)
 
-Official PHP SDK for [PYRX Synapse](https://pyrx.tech) -- CRM, email, and event tracking API.
+Official PHP SDK for [PYRX Synapse](https://synapse.pyrx.tech) -- CRM, email, and event tracking API.
 
 **Zero runtime dependencies.** Uses PHP's built-in `curl`, `json`, and `hash` extensions.
 
