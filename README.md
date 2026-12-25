@@ -209,6 +209,28 @@ try {
 }
 ```
 
+## Sending Email and Idempotency
+
+`sendEmail` always sends an `idempotency_key` with `POST /v1/send`, so a retried request can never deliver the same email twice.
+
+```php
+// No key given: the SDK generates a UUID v4 for this call.
+$client->sendEmail('welcome', ['email' => 'jane@example.com']);
+
+// Bring your own key (for example an order id) to dedupe across separate calls.
+$client->sendEmail('receipt', ['email' => 'jane@example.com'], idempotencyKey: 'order_1042_receipt');
+```
+
+- If you omit `idempotencyKey` (or pass `null` or an empty string), the SDK generates a fresh UUID v4 once per `sendEmail` call.
+- The same key is reused on every automatic retry of that call (429, 5xx, connection errors). Your `$to` and `$attributes` arrays are never modified.
+- Two separate `sendEmail` calls without a key get different keys. To dedupe across calls, pass your own key.
+- The server remembers a key for 24 hours per workspace and environment. A repeated call with the same key and body returns the first result with the response header `Idempotent-Replayed: true` and sends nothing.
+- Error codes you may see:
+  - `409` `idempotency_in_progress`: the first call with this key is still running. Not retried by the SDK; call again later with the same key.
+  - `422` `idempotency_key_reused`: the key was already used with a different request body. Not retried; use a new key.
+  - `503` `idempotency_store_unavailable`: the server could not check the key. Retried by the SDK like any 503, with the same key.
+- Other methods (`track`, `identify`, ...) are unchanged and do not generate a key.
+
 ## Retry Behavior
 
 The client automatically retries on:
@@ -217,7 +239,9 @@ The client automatically retries on:
 
 Backoff: `min(1.0 * 2^attempt, 30s) + random jitter (0-0.5s)`. For 429 responses, the `Retry-After` header value is used instead.
 
-Non-retryable errors (401, 403, 422, etc.) are raised immediately.
+Non-retryable errors (401, 403, 409, 422, etc.) are raised immediately.
+
+`sendEmail` reuses one idempotency key across all retries; see [Sending Email and Idempotency](#sending-email-and-idempotency).
 
 ## License
 
