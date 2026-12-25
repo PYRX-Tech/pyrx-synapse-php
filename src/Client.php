@@ -166,6 +166,11 @@ class Client
 
     /**
      * Send a transactional email.
+     *
+     * When $idempotencyKey is null or an empty string, a UUID v4 is generated
+     * once per call and sent as `idempotency_key`. The body is built once, so
+     * every automatic retry of this call carries the same key and the server
+     * (which dedupes /v1/send for 24 h) never sends a duplicate email.
      */
     public function sendEmail(
         string $templateSlug,
@@ -180,9 +185,9 @@ class Client
         if ($attributes !== null) {
             $body['attributes'] = $attributes;
         }
-        if ($idempotencyKey !== null) {
-            $body['idempotency_key'] = $idempotencyKey;
-        }
+        $body['idempotency_key'] = ($idempotencyKey === null || $idempotencyKey === '')
+            ? self::generateIdempotencyKey()
+            : $idempotencyKey;
 
         return $this->request('POST', '/v1/send', body: $body);
     }
@@ -226,6 +231,18 @@ class Client
     }
 
     // -- Private helpers ------------------------------------------------------
+
+    /**
+     * Generate a random (version 4, RFC 4122) UUID string.
+     */
+    private static function generateIdempotencyKey(): string
+    {
+        $bytes = random_bytes(16);
+        $bytes[6] = chr((ord($bytes[6]) & 0x0f) | 0x40); // version 4
+        $bytes[8] = chr((ord($bytes[8]) & 0x3f) | 0x80); // variant 10xx
+
+        return vsprintf('%s%s-%s-%s-%s-%s%s%s', str_split(bin2hex($bytes), 4));
+    }
 
     private function detectEnvironment(string $apiKey): string
     {

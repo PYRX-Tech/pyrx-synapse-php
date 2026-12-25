@@ -234,6 +234,167 @@ class ClientTest extends TestCase
         $this->assertStringEndsWith('/v1/send', $client->requests[0]['url']);
     }
 
+    // -- Send Email idempotency (REQ-0001) -------------------------------------
+
+    private const UUID_V4_PATTERN = '/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/';
+
+    private function makeClientWithRetries(int $maxRetries): TestableClient
+    {
+        return new TestableClient(
+            apiKey: self::API_KEY,
+            workspaceId: self::WORKSPACE_ID,
+            baseUrl: self::BASE_URL,
+            timeout: 5,
+            maxRetries: $maxRetries,
+        );
+    }
+
+    public function testSendEmailGeneratesUuidV4KeyAndReusesItOnRetry(): void
+    {
+        $client = $this->makeClient();
+        $client->responses[] = ['status' => 503, 'body' => '{"detail":"unavailable"}'];
+        $client->responses[] = ['status' => 200, 'body' => '{"email_log_id":"el_1","status":"queued"}'];
+
+        $result = $client->sendEmail('welcome', ['email' => 'a@b.com']);
+
+        $this->assertSame('el_1', $result['email_log_id']);
+        $this->assertCount(2, $client->requests);
+        $first = $client->requests[0]['body']['idempotency_key'];
+        $second = $client->requests[1]['body']['idempotency_key'];
+        $this->assertMatchesRegularExpression(self::UUID_V4_PATTERN, $first);
+        $this->assertSame($first, $second);
+        $this->assertSame('/v1/send', substr($client->requests[0]['url'], strlen(self::BASE_URL)));
+    }
+
+    public function testSendEmailKeepsCallerKeyUnchangedOnEveryRetry(): void
+    {
+        $client = $this->makeClientWithRetries(3);
+        $client->responses[] = ['status' => 500, 'body' => '{"detail":"boom"}'];
+        $client->responses[] = ['status' => 502, 'body' => '{"detail":"bad gateway"}'];
+        $client->responses[] = ['status' => 200, 'body' => '{"email_log_id":"el_1","status":"queued"}'];
+
+        $client->sendEmail('welcome', ['email' => 'a@b.com'], idempotencyKey: 'k1');
+
+        $this->assertCount(3, $client->requests);
+        foreach ($client->requests as $request) {
+            $this->assertSame('k1', $request['body']['idempotency_key']);
+        }
+    }
+
+    public function testSendEmailGeneratesDifferentKeysForSeparateCalls(): void
+    {
+        $client = $this->makeClient();
+        $client->responses[] = ['status' => 200, 'body' => '{"email_log_id":"el_1","status":"queued"}'];
+        $client->responses[] = ['status' => 200, 'body' => '{"email_log_id":"el_2","status":"queued"}'];
+
+        $client->sendEmail('welcome', ['email' => 'a@b.com']);
+        $client->sendEmail('welcome', ['email' => 'a@b.com']);
+
+        $this->assertNotSame(
+            $client->requests[0]['body']['idempotency_key'],
+            $client->requests[1]['body']['idempotency_key'],
+        );
+    }
+
+    public function testSendEmailGeneratesKeyWhenEmptyString(): void
+    {
+        $client = $this->makeClient();
+        $client->responses[] = ['status' => 200, 'body' => '{"email_log_id":"el_1","status":"queued"}'];
+
+        $client->sendEmail('welcome', ['email' => 'a@b.com'], idempotencyKey: '');
+
+        $this->assertMatchesRegularExpression(
+            self::UUID_V4_PATTERN,
+            $client->requests[0]['body']['idempotency_key'],
+        );
+    }
+
+    public function testSendEmailDoesNotMutateCallerArguments(): void
+    {
+        $client = $this->makeClient();
+        $client->responses[] = ['status' => 200, 'body' => '{"email_log_id":"el_1","status":"queued"}'];
+        $to = ['email' => 'a@b.com'];
+        $attributes = ['name' => 'Jane'];
+
+        $client->sendEmail('welcome', $to, $attributes);
+
+        $this->assertSame(['email' => 'a@b.com'], $to);
+        $this->assertSame(['name' => 'Jane'], $attributes);
+        $this->assertSame(['template_slug', 'to', 'attributes', 'idempotency_key'], array_keys($client->requests[0]['body']));
+    }
+
+    public function testSendEmailDoesNotRetry409IdempotencyInProgress(): void
+    {
+        $client = $this->makeClientWithRetries(3);
+        $client->responses[] = ['status' => 409, 'body' => '{"detail":"in progress","code":"idempotency_in_progress"}'];
+        $client->responses[] = ['status' => 200, 'body' => '{"email_log_id":"el_1","status":"queued"}'];
+
+        try {
+            $client->sendEmail('welcome', ['email' => 'a@b.com']);
+            $this->fail('Expected SynapseError');
+        } catch (SynapseError $e) {
+            $this->assertSame(409, $e->status);
+            $this->assertSame('idempotency_in_progress', $e->errorCode);
+            $this->assertCount(1, $client->requests);
+            $this->assertSame(0, $client->sleepCallCount);
+        }
+    }
+
+    public function testSendEmailDoesNotRetry422IdempotencyKeyReused(): void
+    {
+        $client = $this->makeClientWithRetries(3);
+        $client->responses[] = ['status' => 422, 'body' => '{"detail":"key reused","code":"idempotency_key_reused"}'];
+        $client->responses[] = ['status' => 200, 'body' => '{"email_log_id":"el_1","status":"queued"}'];
+
+        try {
+            $client->sendEmail('welcome', ['email' => 'a@b.com'], idempotencyKey: 'k1');
+            $this->fail('Expected SynapseValidationError');
+        } catch (SynapseValidationError $e) {
+            $this->assertSame(422, $e->status);
+            $this->assertSame('idempotency_key_reused', $e->errorCode);
+            $this->assertCount(1, $client->requests);
+        }
+    }
+
+    public function testSendEmailRetries503IdempotencyStoreUnavailableWithSameKey(): void
+    {
+        $client = $this->makeClient();
+        $client->responses[] = [
+            'status' => 503,
+            'body' => '{"detail":"store down","code":"idempotency_store_unavailable"}',
+            'headers' => "retry-after: 2\r\n",
+        ];
+        $client->responses[] = ['status' => 200, 'body' => '{"email_log_id":"el_1","status":"queued"}'];
+
+        $client->sendEmail('welcome', ['email' => 'a@b.com']);
+
+        $this->assertCount(2, $client->requests);
+        $this->assertSame(
+            $client->requests[0]['body']['idempotency_key'],
+            $client->requests[1]['body']['idempotency_key'],
+        );
+    }
+
+    public function testOtherMethodsDoNotGenerateIdempotencyKey(): void
+    {
+        $client = $this->makeClient();
+        $ok = ['status' => 200, 'body' => '{}'];
+        array_push($client->responses, $ok, $ok, $ok, $ok);
+
+        $client->track('u1', 'click');
+        $client->trackBatch([['external_id' => 'u1', 'event_name' => 'click']]);
+        $client->identify('u1', email: 'a@b.com');
+        $client->identifyBatch([['external_id' => 'u1']]);
+
+        $this->assertCount(4, $client->requests);
+        foreach ($client->requests as $request) {
+            $this->assertArrayNotHasKey('idempotency_key', $request['body']);
+            foreach ($request['body']['events'] ?? $request['body']['contacts'] ?? [] as $item) {
+                $this->assertArrayNotHasKey('idempotency_key', $item);
+            }
+        }
+    }
+
     // -- Contacts sub-client ---------------------------------------------------
 
     public function testContactsList(): void
